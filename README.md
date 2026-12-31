@@ -1,8 +1,12 @@
 # Native ARM64 D3D11 user-mode driver
 
+[GarnetWoA](https://github.com/GarnetWoA/GarnetWoA) · [Installation guide](https://github.com/GarnetWoA/GarnetWoA/blob/main/docs/INSTALL.md)
+
+Development source for the [Adreno 710 graphics stack](https://github.com/GarnetWoA/GarnetWoA#graphics). A standalone checkout lacks some required build inputs.
+
 `garnet_d3d11umd.dll` = Triton DDI translation + DXVK, on Turnip (`libvulkan_freedreno.dll`, loaded from the same directory).
 OBSERVED (phone, 2026-12-24, installed by the INF): on the system d3d11.dll offscreen, shared and keyed mutex pass, window; since
-builds 20 to 25 also dwm, explorer and normal programs. See the integration checkout's `docs/informes/GPU_UMD.md`.
+builds 20 to 25 also dwm, explorer and normal programs. See [GPU driver notes](https://github.com/GarnetWoA/GarnetWoA/blob/main/docs/informes/GPU_UMD.md).
 
 ## Modes
 
@@ -87,3 +91,9 @@ Mesa supplies `src/freedreno/vulkan/{tu_umd.h,garnet_gpu_abi.h,tu_knl_win32.cc}`
 
 Read, not built: `triton/winsys/tritonDxgi.c` of 1 (sha256 `7938b8f53ee5fc811accff5770c3c691743477aff269d9f94727a74b8cc67b57`);
 rotate and blt in `driver.cpp` follow it.
+
+## License
+
+Original project code and documentation are available under the [MIT license](LICENSE).
+Keep the copyright and permission notices when redistributing copies or substantial portions.
+Preserve the [third-party notices](NOTICES) for Triton, DXVK and other components.
