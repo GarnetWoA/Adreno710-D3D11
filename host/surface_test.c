@@ -17,7 +17,7 @@ int main(void)
                assert(gs_valid(&s, sizeof(s), &o) == (s.bytes <= GW_VA_END / 2));
    assert(gs_describe(&s, 64, 64, 28, 0));
 #define BAD(field, value) do { o = s; o.field = (value); struct gw_surface t; assert(!gs_valid(&o, sizeof(o), &t)); } while (0)
-   BAD(magic, GW_MAGIC); BAD(flags, 4); BAD(modifier, 1); BAD(reserved, 1); BAD(width, 0); BAD(width, 65); BAD(height, 257); /* 64 to 256 rows fit in the 64 KiB */ BAD(height, 0xffffffff);
+   BAD(magic, GW_MAGIC); BAD(flags, 4); BAD(modifier, 1); BAD(rotation, 5); BAD(width, 0); BAD(width, 65); BAD(height, 257); /* 64 to 256 rows fit in the 64 KiB */ BAD(height, 0xffffffff);
    BAD(pitch, 252); BAD(pitch, 260); BAD(pitch, 0); BAD(pitch, 0xffffffc0); BAD(bytes, 0); BAD(bytes, 64 * 256 - 4096);
    BAD(bytes, s.bytes + 1); BAD(bytes, ~0ull << 12); BAD(format, 40); BAD(format, 0);
    assert(!gs_valid(&s, sizeof(s) - 1, &o) && !gs_valid(&s, sizeof(struct gw_alloc), &o) && !gs_valid(NULL, sizeof(s), &o));

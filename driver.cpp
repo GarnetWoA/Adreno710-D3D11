@@ -165,7 +165,11 @@ static HRESULT allocate(Dev *d, D3D10DDI_HRTRESOURCE rt, gw_surface *s, const DX
     D3DDDI_ALLOCATIONINFO2 info{};
     info.pPrivateDriverData=s;
     info.PrivateDriverDataSize=sizeof(*s);
-    if (primary) { info.Flags.Primary=1; info.VidPnSourceId=primary->VidPnSourceId; }
+    if (primary) {
+        info.Flags.Primary=1; info.VidPnSourceId=primary->VidPnSourceId;
+        s->rotation=primary->ModeDesc.Rotation; // the kernel driver tells Windows (DescribeAllocation)
+        logf("primary flags %x mode %ux%u rotation %u",primary->Flags,primary->ModeDesc.Width,primary->ModeDesc.Height,unsigned(primary->ModeDesc.Rotation));
+    }
     D3DDDICB_ALLOCATE a{};
     a.hResource=rt.handle;
     a.NumAllocations=1;
@@ -193,7 +197,7 @@ static HRESULT createShared(Dev *d,const D3D11DDIARG_CREATERESOURCE *a,Res *r,D3
         // Another size or format than the screen: the runtime copies instead of flipping when told so.
         logf("optional primary refused: %08lx",hr);
         a->pPrimaryDesc->DriverFlags|=DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT;
-        s.flags&=~GW_PRIMARY;
+        s.flags&=~GW_PRIMARY; s.rotation=0;
         hr=allocate(d,rt,&s,nullptr,&r->allocation);
     }
     if (FAILED(hr)) return hr;
