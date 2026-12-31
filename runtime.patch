@@ -1,0 +1,913 @@
+--- a/src/d3d11/d3d11_context.h
++++ b/src/d3d11/d3d11_context.h
+@@ -1223,6 +1223,9 @@
+       m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
+ 
+       if (unlikely(!m_csData)) {
++        // Garnet: no data to append to if this throws
++        m_csDataType = D3D11CmdType::None;
++
+         GetTypedContext()->EmitCsChunk(std::move(m_csChunk));
+         m_csChunk = AllocCsChunk();
+ 
+@@ -1231,6 +1234,7 @@
+ 
+         // We must record this command after the potential
+         // flush since the caller may still access the data
++        m_csDataType = type;
+         m_csData = m_csChunk->pushCmd<M, Cmd>(command, count);
+       }
+     }
+--- a/src/d3d11/d3d11_context_imm.cpp
++++ b/src/d3d11/d3d11_context_imm.cpp
+@@ -46,8 +46,13 @@
+     if (this_thread::isInModuleDetachment())
+       return;
+ 
+-    ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
+-    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++    try {
++      ExecuteFlush(GpuFlushType::ExplicitFlush, nullptr, true);
++    } catch (const DxvkError& e) {
++      // Garnet: device lost, nothing left to flush
++      Logger::err(e.message());
++    }
++
+     SynchronizeDevice();
+   }
+   
+@@ -1083,6 +1088,9 @@
+           GpuFlushType                FlushType,
+           HANDLE                      hEvent,
+           BOOL                        Synchronize) {
++    // Garnet: throws after device loss, when no submission would end the waits below
++    SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
++
+     // Exit early if there's nothing to do
+     if (!GetPendingCsChunks() && !hEvent) {
+       if (Synchronize)
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -245,8 +245,13 @@
+       return S_FALSE;
+     
+     try {
++      // Read first, the constructor takes it. Opened surfaces have content
++      bool umdOpened = t_umdSurface && t_umdSurface->opened;
++
+       Com<D3D11Texture2D> texture = new D3D11Texture2D(this, &desc, nullptr, nullptr);
+-      m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
++
++      if (!umdOpened)
++        m_initializer->InitTexture(texture->GetCommonTexture(), pInitialData);
+       *ppTexture2D = texture.ref();
+       return S_OK;
+     } catch (const DxvkError& e) {
+--- a/src/d3d11/d3d11_initializer.cpp
++++ b/src/d3d11/d3d11_initializer.cpp
+@@ -331,7 +331,9 @@
+ 
+ 
+   void D3D11Initializer::SyncSharedTexture(D3D11CommonTexture* pResource) {
+-    if (!(pResource->Desc()->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE)))
++    bool umdSurface = pResource->HasImage() && pResource->GetImage()->info().umdAllocation;
++
++    if (!umdSurface && !(pResource->Desc()->MiscFlags & (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX | D3D11_RESOURCE_MISC_SHARED_NTHANDLE)))
+       return;
+ 
+     // Ensure that initialization commands are submitted and waited on before
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -7,6 +7,8 @@
+ #include "../util/util_win32_compat.h"
+ 
+ namespace dxvk {
++
++  thread_local const D3D11UmdSurface* t_umdSurface = nullptr;
+   
+   D3D11CommonTexture::D3D11CommonTexture(
+           ID3D11Resource*             pInterface,
+@@ -71,6 +73,35 @@
+       imageInfo.primary = VK_TRUE;
+     }
+ 
++    const D3D11UmdSurface* umdSurface = std::exchange(t_umdSurface, nullptr);
++
++    if (umdSurface) {
++      imageInfo.umdAllocation = umdSurface->allocation;
++      imageInfo.umdPitch      = umdSurface->pitch;
++      imageInfo.umdBytes      = umdSurface->bytes;
++      imageInfo.umdOpened     = umdSurface->opened;
++      imageInfo.primary       = umdSurface->primary;
++      imageInfo.shared        = VK_TRUE;
++
++      // Back buffers and shared surfaces take views of the sRGB twin
++      switch (m_desc.Format) {
++        case DXGI_FORMAT_R8G8B8A8_UNORM:
++        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
++          formatFamily = m_device->LookupFamily(DXGI_FORMAT_R8G8B8A8_TYPELESS, formatMode);
++          break;
++        case DXGI_FORMAT_B8G8R8A8_UNORM:
++        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
++          formatFamily = m_device->LookupFamily(DXGI_FORMAT_B8G8R8A8_TYPELESS, formatMode);
++          break;
++        case DXGI_FORMAT_B8G8R8X8_UNORM:
++        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
++          formatFamily = m_device->LookupFamily(DXGI_FORMAT_B8G8R8X8_TYPELESS, formatMode);
++          break;
++        default:
++          break;
++      }
++    }
++
+     if (!pDevice->GetOptions()->disableMsaa)
+       DecodeSampleCount(m_desc.SampleDesc.Count, &imageInfo.sampleCount);
+ 
+@@ -176,6 +207,17 @@
+     VkMemoryPropertyFlags memoryProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+     std::tie(m_mapMode, memoryProperties) = DetermineMapMode(pDevice, &imageInfo);
+     
++    // The runtime's surfaces have a fixed linear layout and are
++    // never mapped directly
++    if (umdSurface) {
++      imageInfo.tiling = VK_IMAGE_TILING_LINEAR;
++
++      if (m_mapMode == D3D11_COMMON_TEXTURE_MAP_MODE_DIRECT) {
++        m_mapMode = D3D11_COMMON_TEXTURE_MAP_MODE_DYNAMIC;
++        memoryProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++      }
++    }
++
+     // If the image is mapped directly to host memory, we need
+     // to enable linear tiling, and DXVK needs to be aware that
+     // the image can be accessed by the host.
+--- a/src/d3d11/d3d11_texture.h
++++ b/src/d3d11/d3d11_texture.h
+@@ -81,6 +81,23 @@
+    * aims to work around the issue that there are three
+    * different interfaces for basically the same thing.
+    */
++  /**
++   * \brief Garnet: storage for the next 2D texture created on this thread
++   *
++   * Set by the user-mode driver around CreateTexture2D, for surfaces whose
++   * memory belongs to the D3D runtime.
++   */
++  struct D3D11UmdSurface {
++    uint32_t      allocation;
++    uint32_t      pitch;
++    VkDeviceSize  bytes;
++    bool          opened;
++    bool          primary;
++  };
++
++  extern thread_local const D3D11UmdSurface* t_umdSurface;
++
++
+   class D3D11CommonTexture {
+     
+   public:
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -3,6 +3,8 @@
+ #include "dxvk_cmdlist.h"
+ #include "dxvk_device.h"
+ 
++#include <tu_umd.h>
++
+ namespace dxvk {
+ 
+   DxvkDeviceQueue getQueueForCommandBuffer(DxvkDevice* device, DxvkCmdBuffer cmdBuffer) {
+@@ -60,7 +62,7 @@
+   VkResult DxvkCommandSubmission::submit(
+           DxvkDevice*               device,
+           VkQueue                   queue,
+-          const VkFrameBoundaryEXT* frameBoundary) {
++          const small_vector<uint32_t, 8>* primaries) {
+     auto vk = device->vkd();
+ 
+     VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+@@ -80,8 +82,11 @@
+       submitInfo.pSignalSemaphoreInfos = m_semaphoreSignals.data();
+     }
+ 
+-    if (frameBoundary)
+-      submitInfo.pNext = frameBoundary;
++    // The driver reports them to the kernel with this command buffer
++    if (primaries && !m_commandBuffers.empty()) {
++      device->instance()->umd()->written(m_commandBuffers.back().commandBuffer,
++        primaries->data(), primaries->size());
++    }
+ 
+     VkResult vr = VK_SUCCESS;
+ 
+@@ -230,7 +235,7 @@
+     m_vkd           (device->vkd()),
+     m_vki           (device->vki()),
+     m_checkpoints   (device->getCheckpointBuffer()),
+-    m_trackWrittenPrimaries(m_device->features().extFrameBoundary.frameBoundary) {
++    m_trackWrittenPrimaries(m_device->instance()->umd() && m_device->instance()->umd()->written) {
+     const auto& graphicsQueue = m_device->queues().graphics;
+     const auto& transferQueue = m_device->queues().transfer;
+ 
+@@ -274,16 +279,7 @@
+       bool isLast  = i == m_cmdSubmissions.size() - 1;
+ 
+       const auto& cmd = m_cmdSubmissions[i];
+-      const VkFrameBoundaryEXT* pFrameBoundary = nullptr;
+-
+-      VkFrameBoundaryEXT frameBoundary = { VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT };
+-      if (unlikely(m_trackWrittenPrimaries && cmd.m_writtenPrimaries.size() > 0)) {
+-        // TODO: provide reasonable frameID and flags
+-        frameBoundary.pImages = cmd.m_writtenPrimaries.data();
+-        frameBoundary.imageCount = cmd.m_writtenPrimaries.size();
+-
+-        pFrameBoundary = &frameBoundary;
+-      }
++      const auto* primaries = cmd.m_writtenPrimaries.empty() ? nullptr : &cmd.m_writtenPrimaries;
+ 
+       auto sparseBind = cmd.sparseBind
+         ? &m_cmdSparseBinds[cmd.sparseCmd]
+@@ -324,7 +320,7 @@
+         m_commandSubmission.signalSemaphore(semaphores.transfer,
+           ++timelines.transfer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+ 
+-        if ((status = m_commandSubmission.submit(m_device, transfer.queueHandle, pFrameBoundary)))
++        if ((status = m_commandSubmission.submit(m_device, transfer.queueHandle, primaries)))
+           return status;
+ 
+         m_commandSubmission.waitSemaphore(semaphores.transfer,
+@@ -366,7 +362,7 @@
+         ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+ 
+       // Finally, submit all graphics commands of the current submission
+-      if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle, pFrameBoundary)))
++      if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle, primaries)))
+         return status;
+ 
+       // If there are WSI semaphores involved, do another submit only
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -127,13 +127,13 @@
+      *
+      * \param [in] device DXVK device
+      * \param [in] queue Queue to submit to
+-     * \param [in] frameBoundary The frame boundary info
++     * \param [in] primaries Runtime allocations written by the submission
+      * \returns Submission return value
+      */
+     VkResult submit(
+             DxvkDevice*               device,
+             VkQueue                   queue,
+-            const VkFrameBoundaryEXT* frameBoundary);
++            const small_vector<uint32_t, 8>* primaries);
+ 
+     /**
+      * \brief Resets object
+@@ -172,9 +172,10 @@
+ 
+     std::array<VkCommandBuffer, uint32_t(DxvkCmdBuffer::Count)> cmdBuffers = { };
+ 
+-    small_vector<VkImage, 8> m_writtenPrimaries;
++    // Garnet: allocation handles of the D3D runtime
++    small_vector<uint32_t, 8> m_writtenPrimaries;
+ 
+-    void appendPrimary(VkImage image) {
++    void appendPrimary(uint32_t image) {
+       // Linear search is fine here
+       if (std::find(m_writtenPrimaries.begin(), m_writtenPrimaries.end(), image) == m_writtenPrimaries.end())
+         m_writtenPrimaries.push_back(image);
+@@ -357,7 +358,7 @@
+       // Only images can be primaries, neither buffers nor paged resources
+       if constexpr (std::is_same_v<T, DxvkImage>)
+         if (unlikely(m_trackWrittenPrimaries && access == DxvkAccess::Write && object->info().primary))
+-          m_cmd.appendPrimary(object->handle());
++          m_cmd.appendPrimary(object->info().umdAllocation);
+     }
+ 
+     /**
+--- a/src/dxvk/dxvk_cs.cpp
++++ b/src/dxvk/dxvk_cs.cpp
+@@ -21,17 +21,18 @@
+     auto cmd = m_head;
+     
+     if (m_flags.test(DxvkCsChunkFlag::SingleUse)) {
+-      m_commandOffset = 0;
+-      
+       while (cmd != nullptr) {
+         auto next = cmd->next();
+         cmd->exec(ctx);
+         cmd->~DxvkCsCmd();
+         cmd = next;
++
++        // Garnet: exec may throw, the chunk then holds what is left
++        m_head = next;
+       }
+ 
+-      m_head = nullptr;
+       m_next = &m_head;
++      m_commandOffset = 0;
+     } else {
+       while (cmd != nullptr) {
+         cmd->exec(ctx);
+@@ -98,183 +99,57 @@
+   DxvkCsThread::DxvkCsThread(
+     const Rc<DxvkDevice>&   device,
+     const Rc<DxvkContext>&  context)
+-  : m_device(device), m_context(context),
+-    m_thread([this] { threadFunc(); }) {
+-    
++  : m_device(device), m_context(context) {
++
+   }
+-  
+-  
++
++
+   DxvkCsThread::~DxvkCsThread() {
+-    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-      m_stopped.store(true);
+-    }
+-    
+-    m_condOnAdd.notify_one();
+-    m_thread.join();
+-  }
+-  
+-  
+-  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
+-    uint64_t seq;
+ 
+-    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-      seq = ++m_queueOrdered.seqDispatch;
++  }
+ 
+-      auto& entry = m_queueOrdered.queue.emplace_back();
+-      entry.chunk = std::move(chunk);
+-      entry.seq = seq;
+ 
+-      m_condOnAdd.notify_one();
+-    }
++  // Garnet: everything runs on the calling thread, which is inside a DDI call
++  // and so may use the callbacks of the D3D runtime. Nothing is ever pending.
++  uint64_t DxvkCsThread::dispatchChunk(DxvkCsChunkRef&& chunk) {
++    std::unique_lock lock(m_mutex);
++    execute(std::move(chunk));
+ 
+-    if (seq >= MaxQueuedCsChunks)
+-      synchronize(seq - MaxQueuedCsChunks);
+-    
++    uint64_t seq = m_seqOrdered.load() + 1u;
++    m_seqOrdered.store(seq);
+     return seq;
+   }
+ 
+ 
+   void DxvkCsThread::injectChunk(DxvkCsQueue queue, DxvkCsChunkRef&& chunk, bool synchronize) {
+-    uint64_t timeline = 0u;
+-
+-    { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-      auto& q = getQueue(queue);
+-
+-      if (synchronize)
+-        timeline = ++q.seqDispatch;
+-
+-      auto& entry = q.queue.emplace_back();
+-      entry.chunk = std::move(chunk);
+-      entry.seq = timeline;
+-
+-      m_condOnAdd.notify_one();
+-
+-      if (queue == DxvkCsQueue::HighPriority) {
+-        // Worker will check this flag after executing any
+-        // chunk without causing additional lock contention
+-        m_hasHighPrio.store(true);
+-      }
+-    }
+-
+-    if (synchronize) {
+-      std::unique_lock<dxvk::mutex> lock(m_counterMutex);
+-
+-      m_condOnSync.wait(lock, [this, queue, timeline] {
+-        return getCounter(queue).load() >= timeline;
+-      });
+-    }
++    std::unique_lock lock(m_mutex);
++    execute(std::move(chunk));
+   }
+ 
+ 
+   void DxvkCsThread::synchronize(uint64_t seq) {
+-    // Avoid locking if we know the sync is a no-op, may
+-    // reduce overhead if this is being called frequently
+-    if (seq > m_seqOrdered.load()) {
+-      // We don't need to lock the queue here, if synchronization
+-      // happens while another thread is submitting then there is
+-      // an inherent race anyway
+-      if (seq == SynchronizeAll)
+-        seq = m_queueOrdered.seqDispatch;
+-
+-      auto t0 = dxvk::high_resolution_clock::now();
+-
+-      { std::unique_lock<dxvk::mutex> lock(m_counterMutex);
+-        m_condOnSync.wait(lock, [this, seq] {
+-          return m_seqOrdered.load() >= seq;
+-        });
+-      }
+-
+-      auto t1 = dxvk::high_resolution_clock::now();
+-      auto ticks = std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0);
+-
+-      m_device->addStatCtr(DxvkStatCounter::CsSyncCount, 1);
+-      m_device->addStatCtr(DxvkStatCounter::CsSyncTicks, ticks.count());
+-    }
++    // Callers wait for the GPU next, which may never get the work
++    if (m_device->getDeviceStatus() != VK_SUCCESS)
++      throw DxvkError("Device lost");
+   }
+-  
+-  
+-  void DxvkCsThread::threadFunc() {
+-    env::setThreadName("dxvk-cs");
+-
+-    // Local chunk queues, we use two queues and swap between
+-    // them in order to potentially reduce lock contention.
+-    std::vector<DxvkCsQueuedChunk> ordered;
+-    std::vector<DxvkCsQueuedChunk> highPrio;
+-
+-    try {
+-      while (!m_stopped.load()) {
+-        { std::unique_lock<dxvk::mutex> lock(m_mutex);
+-
+-          auto pred = [this] { return
+-              !m_queueOrdered.queue.empty()
+-              || !m_queueHighPrio.queue.empty()
+-              || m_stopped.load();
+-          };
+-
+-          if (unlikely(!pred())) {
+-            auto t0 = dxvk::high_resolution_clock::now();
+-
+-            m_condOnAdd.wait(lock, [&] {
+-              return pred();
+-            });
+-
+-            auto t1 = dxvk::high_resolution_clock::now();
+-            m_device->addStatCtr(DxvkStatCounter::CsIdleTicks, std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count());
+-          }
+-
+-          std::swap(ordered, m_queueOrdered.queue);
+-          std::swap(highPrio, m_queueHighPrio.queue);
+-
+-          m_hasHighPrio.store(false);
+-        }
+ 
+-        size_t orderedIndex = 0u;
+-        size_t highPrioIndex = 0u;
+ 
+-        while (highPrioIndex < highPrio.size() || orderedIndex < ordered.size()) {
+-          // Re-fill local high-priority queue if the app has queued anything up
+-          // in the meantime, we want to reduce possible synchronization delays.
+-          if (highPrioIndex >= highPrio.size() && m_hasHighPrio.load()) {
+-            highPrio.clear();
+-            highPrioIndex = 0u;
++  void DxvkCsThread::execute(DxvkCsChunkRef&& chunk) {
++    // No recording after device loss: the DDI call reports it. When this
++    // throws the caller keeps its chunk, later calls still use that reference.
++    synchronize(SynchronizeAll);
+ 
+-            std::unique_lock<dxvk::mutex> lock(m_mutex);
+-            std::swap(highPrio, m_queueHighPrio.queue);
+-
+-            m_hasHighPrio.store(false);
+-          }
+-
+-          // Drain high-priority queue first
+-          bool isHighPrio = highPrioIndex < highPrio.size();
+-          auto& entry = isHighPrio ? highPrio[highPrioIndex++] : ordered[orderedIndex++];
+-
+-          m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
+-
+-          entry.chunk->executeAll(m_context.ptr());
+-
+-          if (entry.seq) {
+-            // Use a separate mutex for the chunk counter, this will only
+-            // ever be contested if synchronization is actually necessary.
+-            std::lock_guard lock(m_counterMutex);
+-
+-            auto& counter = isHighPrio ? m_seqHighPrio : m_seqOrdered;
+-            counter.store(entry.seq);
+-
+-            m_condOnSync.notify_all();
+-          }
+-
+-          // Immediately free the chunk to release
+-          // references to any resources held by it
+-          entry.chunk = DxvkCsChunkRef();
+-        }
+-
+-        ordered.clear();
+-        highPrio.clear();
+-      }
+-    } catch (const DxvkError& e) {
+-      Logger::err("Exception on CS thread!");
+-      Logger::err(e.message());
++    try {
++      m_context->addStatCtr(DxvkStatCounter::CsChunkCount, 1);
++      chunk->executeAll(m_context.ptr());
++    } catch (...) {
++      // The context stopped halfway through a command and may have no command list
++      m_device->notifyDeviceLost();
++      throw;
+     }
++
++    // Release references held by the chunk right away
++    chunk = DxvkCsChunkRef();
+   }
+-  
++
+ }
+--- a/src/dxvk/dxvk_cs.h
++++ b/src/dxvk/dxvk_cs.h
+@@ -511,7 +511,6 @@
+    * commands on a DXVK context. 
+    */
+   class DxvkCsThread {
+-    static constexpr uint64_t MaxQueuedCsChunks = 256u;
+   public:
+ 
+     constexpr static uint64_t SynchronizeAll = ~0ull;
+@@ -574,37 +573,11 @@
+     Rc<DxvkDevice>              m_device;
+     Rc<DxvkContext>             m_context;
+ 
+-    alignas(CACHE_LINE_SIZE)
+-    dxvk::mutex                 m_counterMutex;
+-
+-    std::atomic<uint64_t>       m_seqHighPrio = { 0u };
+     std::atomic<uint64_t>       m_seqOrdered  = { 0u };
++    dxvk::recursive_mutex       m_mutex;
+ 
+-    std::atomic<bool>           m_stopped     = { false };
+-    std::atomic<bool>           m_hasHighPrio = { false };
+-
+-    alignas(CACHE_LINE_SIZE)
+-    dxvk::mutex                 m_mutex;
+-    dxvk::condition_variable    m_condOnAdd;
+-    dxvk::condition_variable    m_condOnSync;
+-
+-    DxvkCsChunkQueue            m_queueOrdered;
+-    DxvkCsChunkQueue            m_queueHighPrio;
+-
+-    dxvk::thread                m_thread;
+-
+-    auto& getQueue(DxvkCsQueue which) {
+-      return which == DxvkCsQueue::Ordered
+-        ? m_queueOrdered : m_queueHighPrio;
+-    }
+-
+-    auto& getCounter(DxvkCsQueue which) {
+-      return which == DxvkCsQueue::Ordered
+-        ? m_seqOrdered : m_seqHighPrio;
+-    }
++    void execute(DxvkCsChunkRef&& chunk);
+ 
+-    void threadFunc();
+-    
+   };
+ 
+ }
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -115,6 +115,10 @@
+ 
+ 
+   bool DxvkDevice::canUseGraphicsPipelineLibrary() const {
++    // Garnet: libraries only pay off with worker threads that build the
++    // optimized pipelines, and there are none
++    return false;
++
+     // Without graphicsPipelineLibraryIndependentInterpolationDecoration, we
+     // cannot use this effectively in many games since no client API provides
+     // interpoation qualifiers in vertex shaders.
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -264,6 +264,13 @@
+     }
+ 
+     /**
++     * \brief Garnet: marks the device as lost
++     */
++    void notifyDeviceLost() {
++      m_submissionQueue.notifyDeviceLost();
++    }
++
++    /**
+      * \brief Queries mapped image subresource layout
+      *
+      * Assumes that the image tiling is linear even
+--- a/src/dxvk/dxvk_image.cpp
++++ b/src/dxvk/dxvk_image.cpp
+@@ -2,6 +2,8 @@
+ 
+ #include "dxvk_device.h"
+ 
++#include <tu_umd.h>
++
+ namespace dxvk {
+   
+   DxvkKeyedMutex::DxvkKeyedMutex(
+@@ -157,7 +159,9 @@
+     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
+     m_shared = canShareImage(device, imageInfo, m_info.sharing);
+ 
+-    m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import)
++    m_stableAddress |= m_info.umdAllocation != 0;
++
++    m_globalLayout = (m_info.sharing.mode != DxvkSharedHandleMode::Import && !m_info.umdOpened)
+       ? m_info.initialLayout : m_info.layout;
+ 
+     assignStorage(allocateStorage());
+@@ -333,6 +337,19 @@
+       sharedImportWin32.handle = m_info.sharing.handle;
+     }
+ 
++    // Borrow the runtime's allocation. createImageResource makes any
++    // allocation with a non-null chain dedicated.
++    garnet_umd_layout umdLayout = { GARNET_STYPE_LAYOUT };
++    garnet_umd_import umdImport = { GARNET_STYPE_IMPORT };
++
++    if (m_info.umdAllocation) {
++      umdLayout.pitch = m_info.umdPitch;
++      umdLayout.pNext = std::exchange(imageInfo.pNext, &umdLayout);
++      umdImport.allocation = m_info.umdAllocation;
++      umdImport.bytes = m_info.umdBytes;
++      umdImport.pNext = std::exchange(sharedMemoryInfo, &umdImport);
++    }
++
+     DxvkAllocationInfo allocationInfo = { };
+     allocationInfo.resourceCookie = cookie();
+     allocationInfo.properties = m_properties;
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -70,6 +70,13 @@
+     // Image can be displayed directly on the screen
+     VkBool32 primary = VK_FALSE;
+ 
++    // Garnet: allocation of the D3D runtime that backs this image (0: none),
++    // and its fixed linear layout. opened: the content must survive creation
++    uint32_t umdAllocation = 0;
++    uint32_t umdPitch = 0;
++    VkDeviceSize umdBytes = 0;
++    VkBool32 umdOpened = VK_FALSE;
++
+     // Image view formats that can
+     // be used with this image
+     uint32_t viewFormatCount = 0;
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -260,6 +260,8 @@
+       appInfo.apiVersion            = DxvkVulkanApiVersion;
+ 
+       VkInstanceCreateInfo info = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
++      info.pNext                    = args.umd;
++      m_umd = args.umd;
+       info.pApplicationInfo         = &appInfo;
+       info.enabledLayerCount        = layerNames.size();
+       info.ppEnabledLayerNames      = layerNames.data();
+--- a/src/dxvk/dxvk_instance.h
++++ b/src/dxvk/dxvk_instance.h
+@@ -7,6 +7,8 @@
+ #include "dxvk_extension_provider.h"
+ #include "dxvk_options.h"
+ 
++struct garnet_umd_runtime;
++
+ namespace dxvk {
+ 
+   constexpr uint32_t DxvkVulkanApiVersion = VK_API_VERSION_1_3;
+@@ -19,6 +21,8 @@
+     VkInstance                instance        = VK_NULL_HANDLE;
+     uint32_t                  extensionCount  = 0u;
+     const char**              extensionNames  = nullptr;
++    // Garnet: D3D runtime handed to the Vulkan driver, chained to VkInstanceCreateInfo
++    garnet_umd_runtime*       umd             = nullptr;
+   };
+ 
+ 
+@@ -99,6 +103,13 @@
+     }
+     
+     /**
++     * \brief Garnet: D3D runtime interface, or null
++     */
++    garnet_umd_runtime* umd() const {
++      return m_umd;
++    }
++
++    /**
+      * \brief Vulkan instance handle
+      * \returns The instance handle
+      */
+@@ -194,6 +205,9 @@
+     
+   private:
+ 
++    garnet_umd_runtime*     m_umd = nullptr;
++
++
+     Config                    m_config;
+     DxvkOptions               m_options;
+ 
+--- a/src/dxvk/dxvk_pipemanager.cpp
++++ b/src/dxvk/dxvk_pipemanager.cpp
+@@ -20,13 +20,11 @@
+   void DxvkPipelineWorkers::compilePipelineLibrary(
+           DxvkShaderPipelineLibrary*      library,
+           DxvkPipelinePriority            priority) {
+-    std::unique_lock lock(m_lock);
+-    this->startWorkers();
+-
++    // Garnet: creating a pipeline allocates GPU memory, which only the
++    // calling thread may do
+     m_tasksTotal += 1;
+-
+-    m_buckets[uint32_t(priority)].queue.emplace(library);
+-    notifyWorkers(priority);
++    library->compilePipeline();
++    m_tasksCompleted += 1;
+   }
+ 
+ 
+@@ -34,14 +32,9 @@
+           DxvkGraphicsPipeline*           pipeline,
+     const DxvkGraphicsPipelineStateInfo&  state,
+           DxvkPipelinePriority            priority) {
+-    std::unique_lock lock(m_lock);
+-    this->startWorkers();
+-
+-    pipeline->acquirePipeline();
+     m_tasksTotal += 1;
+-
+-    m_buckets[uint32_t(priority)].queue.emplace(pipeline, state);
+-    notifyWorkers(priority);
++    pipeline->compilePipeline(state);
++    m_tasksCompleted += 1;
+   }
+ 
+ 
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -23,7 +23,6 @@
+     }
+ 
+     // Start threads only when everything else is initialized
+-    m_submitThread = dxvk::thread([this] () { submitCmdLists(); });
+     m_finishThread = dxvk::thread([this] () { finishCmdLists(); });
+   }
+   
+@@ -38,7 +37,6 @@
+     m_appendCond.notify_all();
+     m_submitCond.notify_all();
+ 
+-    m_submitThread.join();
+     m_finishThread.join();
+ 
+     vk->vkDestroySemaphore(vk->device(), m_semaphores.graphics, nullptr);
+@@ -60,7 +58,11 @@
+     entry.submit = std::move(submitInfo);
+ 
+     m_submitQueue.push(std::move(entry));
+-    m_appendCond.notify_all();
++    lock.unlock();
++
++    // Garnet: the D3D runtime only takes work from the thread that is
++    // inside a DDI call, so there is no submission thread
++    submitCmdLists();
+   }
+ 
+ 
+@@ -72,7 +74,9 @@
+     entry.present = std::move(presentInfo);
+ 
+     m_submitQueue.push(std::move(entry));
+-    m_appendCond.notify_all();
++    lock.unlock();
++
++    submitCmdLists();
+   }
+ 
+ 
+@@ -126,18 +130,12 @@
+ 
+ 
+   void DxvkSubmissionQueue::submitCmdLists() {
+-    env::setThreadName("dxvk-submit");
+-
+-    while (!m_stopped.load()) {
++    while (true) {
+       DxvkSubmitEntry entry;
+ 
+       { std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+-        m_appendCond.wait(lock, [this] {
+-          return m_stopped.load() || !m_submitQueue.empty();
+-        });
+-
+-        if (m_stopped.load())
++        if (m_submitQueue.empty())
+           return;
+ 
+         entry = std::move(m_submitQueue.front());
+@@ -173,26 +171,33 @@
+       if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+         m_checkpoints->printHangInfo();
+ 
++      bool drain = false;
++
+       // On success, pass it on to the queue thread
+       { std::unique_lock<dxvk::mutex> lock(m_mutex);
+ 
+         bool doForward = (status == VK_SUCCESS) ||
+           (entry.present.presenter && status != VK_ERROR_DEVICE_LOST);
+ 
+-        if (doForward) {
+-          m_finishQueue.push(std::move(entry));
+-        } else {
++        if (!doForward) {
+           Logger::err(str::format("DxvkSubmissionQueue: Command submission failed: ", status));
+           m_lastError = status;
++          drain = status != VK_ERROR_DEVICE_LOST;
+ 
+-          if (status != VK_ERROR_DEVICE_LOST)
+-            m_device->waitForIdle();
++          // Garnet: the queue thread signals its fences and events, in order
++          doForward = entry.submit.cmdList != nullptr && !drain;
+         }
+ 
++        if (doForward)
++          m_finishQueue.push(std::move(entry));
++
+         m_submitQueue.pop();
+         m_submitCond.notify_all();
+       }
+ 
++      if (drain)
++        m_device->waitForIdle();
++
+       // Good time to invoke allocator tasks now since we
+       // expect this to get called somewhat periodically.
+       m_device->m_objects.memoryManager().performTimedTasks();
+@@ -251,12 +256,10 @@
+         if (status == VK_ERROR_DEVICE_LOST && m_checkpoints)
+           m_checkpoints->printHangInfo();
+ 
+-        if (status != VK_SUCCESS) {
+-          m_lastError = status;
+-
+-          if (status != VK_ERROR_DEVICE_LOST)
+-            m_device->waitForIdle();
+-        }
++        // Garnet: after any failed wait the GPU may still use the list. Waiting
++        // for idle here would wait for the entry this thread has not popped.
++        if (status != VK_SUCCESS)
++          m_lastError = VK_ERROR_DEVICE_LOST;
+       } else if (entry.present.presenter != nullptr) {
+         // Signal the frame and then immediately destroy the reference.
+         // This is necessary since the front-end may want to explicitly
+@@ -276,8 +279,10 @@
+       m_finishCond.notify_all();
+       lock.unlock();
+ 
+-      // Free the command list and associated objects now
+-      if (entry.submit.cmdList != nullptr) {
++      // Free the command list and associated objects now. Garnet: after device
++      // loss the GPU may still read it, so its memory must not be recorded into
++      // again. Dropping it instead frees the memory behind the kernel's fence.
++      if (entry.submit.cmdList != nullptr && m_lastError.load() != VK_ERROR_DEVICE_LOST) {
+         entry.submit.cmdList->reset();
+         m_device->recycleCommandList(entry.submit.cmdList);
+       }
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -87,6 +87,13 @@
+     VkResult getLastError() const {
+       return m_lastError.load();
+     }
++
++    /**
++     * \brief Garnet: marks the device as lost
++     */
++    void notifyDeviceLost() {
++      m_lastError = VK_ERROR_DEVICE_LOST;
++    }
+     
+     /**
+      * \brief Submits a command list asynchronously
+@@ -196,7 +203,6 @@
+     std::queue<DxvkSubmitEntry> m_submitQueue;
+     std::queue<DxvkSubmitEntry> m_finishQueue;
+ 
+-    dxvk::thread                m_submitThread;
+     dxvk::thread                m_finishThread;
+ 
+     sync::Fence                 m_submitTimeline;

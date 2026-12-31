@@ -1,0 +1,128 @@
+--- a/src/dxvk/dxvk_buffer.cpp	2026-12-25 00:23:05.252251715 +0100
++++ b/src/dxvk/dxvk_buffer.cpp	2026-12-25 00:23:05.264705803 +0100
+@@ -17,8 +17,6 @@
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+     m_sharingMode   (device->getSharingMode()),
+     m_info          (createInfo) {
+-    m_allocator->registerResource(this);
+-
+     // Assign debug name to buffer
+     if (device->debugFlags().test(DxvkDebugFlag::Capture)) {
+       m_debugName = createDebugName(createInfo.debugName);
+@@ -32,6 +30,9 @@
+ 
+     // Create and assign actual buffer resource
+     assignStorage(allocateStorage());
++
++    // Last: a constructor that throws never reaches the unregister in the destructor
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+@@ -48,8 +49,6 @@
+     m_sharingMode   (device->getSharingMode()),
+     m_info          (createInfo),
+     m_stableAddress (true) {
+-    m_allocator->registerResource(this);
+-
+     DxvkAllocationInfo allocationInfo = { };
+     allocationInfo.resourceCookie = cookie();
+ 
+@@ -60,6 +59,7 @@
+     m_sharingMode.fill(info);
+ 
+     assignStorage(allocator.importBufferResource(info, allocationInfo, importInfo));
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+--- a/src/dxvk/dxvk_buffer.h	2026-12-25 00:23:05.252947763 +0100
++++ b/src/dxvk/dxvk_buffer.h	2026-12-25 00:23:05.264791588 +0100
+@@ -287,7 +287,13 @@
+       info.size = m_info.size;
+       m_sharingMode.fill(info);
+ 
+-      return m_allocator->createBufferResource(info, allocationInfo, cache);
++      auto storage = m_allocator->createBufferResource(info, allocationInfo, cache);
++
++      // After device loss every allocation fails, and all callers use the result
++      if (unlikely(!storage))
++        throw DxvkError("DxvkBuffer: Failed to allocate storage");
++
++      return storage;
+     }
+ 
+     /**
+--- a/src/dxvk/dxvk_context.cpp	2026-12-25 00:23:05.254333051 +0100
++++ b/src/dxvk/dxvk_context.cpp	2026-12-25 00:23:05.266040365 +0100
+@@ -1559,6 +1559,9 @@
+ 
+     auto storage = image->allocateStorageWithUsage(usage, 0u);
+ 
++    if (unlikely(!storage))
++      throw DxvkError("DxvkContext: Failed to allocate image storage");
++
+     DxvkRelocateImageInfo relocateInfo;
+     relocateInfo.image = image;
+     relocateInfo.storage = storage;
+@@ -2458,6 +2461,10 @@
+         usageInfo.viewFormats = &format;
+ 
+         auto newStorage = dstImage->allocateStorageWithUsage(usageInfo, 0u);
++
++        if (unlikely(!newStorage))
++          throw DxvkError("DxvkContext: Failed to allocate image storage");
++
+         auto oldStorage = dstImage->assignStorageWithUsage(std::move(newStorage), usageInfo);
+ 
+         m_descriptorState.dirtyViews(dstImage->getShaderStages());
+--- a/src/dxvk/dxvk_image.cpp	2026-12-25 00:23:05.253635869 +0100
++++ b/src/dxvk/dxvk_image.cpp	2026-12-25 00:23:05.264968634 +0100
+@@ -129,8 +129,6 @@
+     m_properties    (memFlags),
+     m_shaderStages  (util::shaderStages(createInfo.stages)),
+     m_info          (createInfo) {
+-    m_allocator->registerResource(this);
+-
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+     m_unifiedLayoutAvailable = device->features().khrUnifiedImageLayouts.unifiedImageLayouts;
+ 
+@@ -165,6 +163,7 @@
+       ? m_info.initialLayout : m_info.layout;
+ 
+     assignStorage(allocateStorage());
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+@@ -181,8 +180,6 @@
+     m_info          (createInfo),
+     m_stableAddress (true),
+     m_globalLayout  (createInfo.initialLayout) {
+-    m_allocator->registerResource(this);
+-
+     copyFormatList(createInfo.viewFormatCount, createInfo.viewFormats);
+ 
+     // Create backing storage for existing image resource
+@@ -191,6 +188,7 @@
+ 
+     VkImageCreateInfo imageInfo = getImageCreateInfo(DxvkImageUsageInfo());
+     assignStorage(m_allocator->importImageResource(imageInfo, allocationInfo, imageHandle));
++    m_allocator->registerResource(this);
+   }
+ 
+ 
+@@ -275,7 +273,12 @@
+ 
+ 
+   Rc<DxvkResourceAllocation> DxvkImage::allocateStorage() {
+-    return allocateStorageWithUsage(DxvkImageUsageInfo(), 0u);
++    auto storage = allocateStorageWithUsage(DxvkImageUsageInfo(), 0u);
++
++    if (unlikely(!storage))
++      throw DxvkError("DxvkImage: Failed to allocate storage");
++
++    return storage;
+   }
+ 
+ 

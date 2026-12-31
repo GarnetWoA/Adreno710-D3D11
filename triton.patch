@@ -1,0 +1,23 @@
+--- a/translate/tritonCore.h
++++ b/translate/tritonCore.h
+@@ -517,9 +517,6 @@
+ HRESULT tritonGetCaps(const struct triton_wa_config *cfg,
+                       const struct triton_host_caps11 *hc,
+                       const D3D10_2DDIARG_GETCAPS *pArgs);
+-#ifdef __cplusplus
+-} /* extern "C" */
+-#endif
+ 
+ BOOL tritonResolveInputLayout(TRITON_DEVICE_CORE *pD);
+ void tritonUnbindReconVs(TRITON_DEVICE_CORE *pD);
+--- a/include/triton_log.h
++++ b/include/triton_log.h
+@@ -56,8 +56,6 @@
+     } while (0)
+ 
+ #define TR_STUB(name) do {                                            \
+-        static LONG _seen = 0;                                        \
+-        if (InterlockedExchange(&_seen, 1) == 0)                      \
+             TR_LOG("STUB %s", (name));                                \
+     } while (0)
+ 

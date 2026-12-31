@@ -1,0 +1,12 @@
+diff --git a/src/dxvk/meson.build b/src/dxvk/meson.build
+index 29b6d44..d0d163b 100644
+--- a/src/dxvk/meson.build
++++ b/src/dxvk/meson.build
+@@ -64,6 +64,7 @@ dxvk_src = [
+   'dxvk_pipelayout.cpp',
+   'dxvk_pipemanager.cpp',
+   'dxvk_platform_exts.cpp',
++  'dxvk_umd_exts.cpp',
+   'dxvk_presenter.cpp',
+   'dxvk_queue.cpp',
+   'dxvk_sampler.cpp',

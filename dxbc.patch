@@ -1,0 +1,37 @@
+--- a/tritonDxbc.c
++++ b/tritonDxbc.c
+@@ -28,7 +28,6 @@
+ 
+ #include "triton_log.h"
+ #include "tritonDxbc.h"
+-#include "npt_workaround.h"  /* npt_host_workaround_flags() + NPT_WA_* bits */
+ 
+ /* ---------- DXBC container format ----------
+  * Field offsets verified by _Static_assert at the bottom of this file. */
+@@ -1134,7 +1133,7 @@
+          * later bound. */
+         if (progType == PROG_VS && blobClass == DXBC_BLOB_TYPE_ISGN
+             && s->dxSysValue == 0 && m && (m & (m - 1)) == 0
+-            && (npt_host_workaround_flags() & NPT_WA_WIDEN_SCALAR_VS_INPUT_MASK))
++            && 0)
+             m = ((m << 1) - 1u) | 0x3u;
+         UINT used;
+         if (blobClass == DXBC_BLOB_TYPE_ISGN) {
+@@ -1247,7 +1246,7 @@
+ 
+     /* Patch in the writer's copy (never the caller's tokens); the
+      * container hash is computed at finalize, after this. */
+-    if (npt_host_workaround_flags() & NPT_WA_LINEARIZE_NOPERSPECTIVE_PS_INPUT)
++    if (0)
+         patchNoPerspectiveDecls((UINT *)pStart, cbTokens);
+ 
+     size_t pad = (4 - (cbTokens & 3)) & 3;
+@@ -1263,7 +1262,7 @@
+  * buffer. The caller stores the result in TRITON_SHADER::pBytecode and
+  * frees via HeapFree on destroy. */
+ 
+-void *tritonBuildDxbc(const UINT *pTokens, SIZE_T cbTokens,
++void *tritonBuildDxbc(UINT edits, const UINT *pTokens, SIZE_T cbTokens,
+                       const void *pInEntries,    UINT cInSigs,
+                       const void *pOutEntries,   UINT cOutSigs,
+                       const void *pPatchEntries, UINT cPatchSigs,

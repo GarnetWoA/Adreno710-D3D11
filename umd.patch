@@ -1,0 +1,798 @@
+diff --git a/src/d3d11/d3d11_device.cpp b/src/d3d11/d3d11_device.cpp
+index d29fc0ed..f06e2067 100644
+--- a/src/d3d11/d3d11_device.cpp
++++ b/src/d3d11/d3d11_device.cpp
+@@ -1445,7 +1445,10 @@ namespace dxvk {
+           REFIID      ReturnedInterface,
+           void**      ppResource) {
+     InitReturnPtr(ppResource);
+-
++#ifdef DXVK_BUILD_UMD
++    Logger::warn("D3D11Device::OpenSharedResource: not supported in UMD");
++    return E_NOTIMPL;
++#else
+     if (!(reinterpret_cast<uintptr_t>(hResource) & 0xc0000000)) {
+       Logger::warn("D3D11Device::OpenSharedResource: Invalid shared handle type");
+       return E_INVALIDARG;
+@@ -1524,6 +1527,7 @@ namespace dxvk {
+     /* try the legacy Proton shared resource implementation */
+     return OpenSharedResourceGeneric<true>(
+       hResource, ReturnedInterface, ppResource);
++#endif
+   }
+   
+   
+@@ -1532,7 +1536,10 @@ namespace dxvk {
+           REFIID      ReturnedInterface,
+           void**      ppResource) {
+     InitReturnPtr(ppResource);
+-
++#ifdef DXVK_BUILD_UMD
++    Logger::warn("D3D11Device::OpenSharedResource: not supported in UMD");
++    return E_NOTIMPL;
++#else
+     if (reinterpret_cast<uintptr_t>(hResource) & 0xc0000000) {
+       Logger::warn("D3D11Device::OpenSharedResource1: Invalid shared handle type");
+       return E_INVALIDARG;
+@@ -1622,6 +1629,7 @@ namespace dxvk {
+     /* try the legacy Proton shared resource implementation */
+     return OpenSharedResourceGeneric<false>(
+       hResource, ReturnedInterface, ppResource);
++#endif
+   }
+ 
+   
+@@ -3742,7 +3750,7 @@ namespace dxvk {
+ 
+ 
+   HMODULE D3D11DXGIDevice::initVendorHacks() {
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(DXVK_BUILD_UMD)
+     if (m_dxvkAdapter->info().vendorId == uint32_t(DxvkGpuVendor::Intel)) {
+       char sysdir[MAX_PATH], path[MAX_PATH];
+       GetSystemDirectoryA(sysdir, sizeof(sysdir));
+@@ -3758,7 +3766,7 @@ namespace dxvk {
+   }
+ 
+   void D3D11DXGIDevice::cleanupVendorHacks() {
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(DXVK_BUILD_UMD)
+     if (m_vendorHacks.igd10iumd64)
+       ::FreeLibrary(m_vendorHacks.igd10iumd64);
+ #endif
+diff --git a/src/d3d11/d3d11_main.cpp b/src/d3d11/d3d11_main.cpp
+index 9e3a1263..ea0d788c 100644
+--- a/src/d3d11/d3d11_main.cpp
++++ b/src/d3d11/d3d11_main.cpp
+@@ -34,6 +34,10 @@ extern "C" {
+       dxvkAdapter  = dxgiVkAdapter->GetDXVKAdapter();
+       dxvkInstance = dxgiVkAdapter->GetDXVKInstance();
+     } else {
++#ifdef DXVK_BUILD_UMD
++      Logger::err("D3D11InternalCreateDevice: UMD must provide a DXVK adapter");
++      return E_INVALIDARG;
++#else
+       Logger::warn("D3D11InternalCreateDevice: Adapter is not a DXVK adapter");
+       DXGI_ADAPTER_DESC desc;
+       pAdapter->GetDesc(&desc);
+@@ -49,6 +53,7 @@ extern "C" {
+ 
+       if (dxvkAdapter == nullptr)
+         return E_FAIL;
++#endif
+     }
+     
+     // Feature levels to probe if the
+@@ -137,6 +142,10 @@ extern "C" {
+       return E_INVALIDARG;
+     
+     if (!pAdapter) {
++#ifdef DXVK_BUILD_UMD
++      Logger::err("D3D11CreateDevice: UMD must provide adapter");
++      return E_INVALIDARG;
++#else
+       // We'll treat everything as hardware, even if the
+       // Vulkan device is actually a software device.
+       if (DriverType != D3D_DRIVER_TYPE_HARDWARE)
+@@ -162,6 +171,7 @@ extern "C" {
+         Logger::err("D3D11CreateDevice: No default adapter available");
+         return hr;
+       }
++#endif
+     } else {
+       // We should be able to query the DXGI factory from the adapter
+       if (FAILED(dxgiAdapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&dxgiFactory)))) {
+@@ -189,6 +199,10 @@ extern "C" {
+     
+     // Create the swap chain, if requested
+     if (ppSwapChain) {
++#ifdef DXVK_BUILD_UMD
++      Logger::err("D3D11CreateDevice: UMD must not require swapchain");
++      return E_INVALIDARG;
++#else
+       DXGI_SWAP_CHAIN_DESC desc = *pSwapChainDesc;
+       hr = dxgiFactory->CreateSwapChain(device.ptr(), &desc, ppSwapChain);
+ 
+@@ -196,6 +210,7 @@ extern "C" {
+         Logger::err("D3D11CreateDevice: Failed to create swap chain");
+         return hr;
+       }
++#endif
+     }
+     
+     // Write back whatever info the application requested
+diff --git a/src/d3d11/d3d11_texture.cpp b/src/d3d11/d3d11_texture.cpp
+index 2da6f5c5..ad530253 100644
+--- a/src/d3d11/d3d11_texture.cpp
++++ b/src/d3d11/d3d11_texture.cpp
+@@ -67,6 +67,10 @@ namespace dxvk {
+       imageInfo.sharing.handle = hSharedHandle;
+     }
+ 
++    if (m_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE) {
++      imageInfo.primary = VK_TRUE;
++    }
++
+     if (!pDevice->GetOptions()->disableMsaa)
+       DecodeSampleCount(m_desc.SampleDesc.Count, &imageInfo.sampleCount);
+ 
+@@ -732,6 +736,7 @@ namespace dxvk {
+   
+   
+   void D3D11CommonTexture::ExportImageInfo() {
++#ifndef DXVK_BUILD_UMD
+     struct d3dkmt_d3d11_desc desc = { };
+     desc.dxgi.size = sizeof(desc);
+     desc.dxgi.version = 4;
+@@ -825,6 +830,7 @@ namespace dxvk {
+ 
+     if (hSharedHandle != INVALID_HANDLE_VALUE)
+       CloseHandle(hSharedHandle);
++#endif
+   }
+   
+   
+diff --git a/src/dxgi/dxgi_adapter.cpp b/src/dxgi/dxgi_adapter.cpp
+index 6eb64e7b..3efd8c50 100644
+--- a/src/dxgi/dxgi_adapter.cpp
++++ b/src/dxgi/dxgi_adapter.cpp
+@@ -167,7 +167,10 @@ namespace dxvk {
+           UINT                      Output,
+           IDXGIOutput**             ppOutput) {
+     InitReturnPtr(ppOutput);
+-    
++#ifdef DXVK_BUILD_UMD
++    Logger::err("DxgiAdapter::EnumOutputs: Not supported for UMD");
++    return DXGI_ERROR_NOT_FOUND;
++#else
+     if (ppOutput == nullptr)
+       return E_INVALIDARG;
+ 
+@@ -212,6 +215,7 @@ namespace dxvk {
+ 
+     *ppOutput = ref(new DxgiOutput(m_factory, this, monitor));
+     return S_OK;
++#endif
+   }
+   
+   
+diff --git a/src/dxgi/dxgi_factory.cpp b/src/dxgi/dxgi_factory.cpp
+index d89409ee..b8b1cd20 100644
+--- a/src/dxgi/dxgi_factory.cpp
++++ b/src/dxgi/dxgi_factory.cpp
+@@ -9,7 +9,10 @@
+ 
+ namespace dxvk {
+ 
++#ifndef DXVK_BUILD_UMD
+   static Singleton<DxvkInstance>   g_dxvkInstance;
++#endif
++
+   static Singleton<DxgiOptions>    g_dxgiOptions;
+ 
+   static dxvk::mutex               s_globalHDRStateMutex;
+@@ -78,9 +81,17 @@ namespace dxvk {
+     return S_OK;
+   }
+ 
+-
+   DxgiFactory::DxgiFactory(UINT Flags)
+-  : m_instance        (g_dxvkInstance.acquire(0)),
++  : DxgiFactory(DxvkInstanceImportInfo(), Flags) {
++
++  }
++
++  DxgiFactory::DxgiFactory(const DxvkInstanceImportInfo &args, UINT Flags)
++#ifndef DXVK_BUILD_UMD
++  : m_instance        (g_dxvkInstance.acquire(args, 0)),
++#else
++  : m_instance        (new DxvkInstance(args, 0)),
++#endif
+     m_interop         (this),
+     m_options         (g_dxgiOptions.acquire(m_instance->config())),
+     m_monitorInfo     (this, *m_options),
+@@ -92,6 +103,7 @@ namespace dxvk {
+     // filter options are used.
+     std::vector<HMONITOR> monitors;
+ 
++#ifndef DXVK_BUILD_UMD
+     for (uint32_t i = 0; ; i++) {
+       HMONITOR hmon = wsi::enumMonitors(i);
+ 
+@@ -126,7 +138,7 @@ namespace dxvk {
+         }
+       }
+     }
+-
++#endif
+     // If any monitors are left on the list, enable the
+     // fallback to always enumerate all monitors.
+     if ((m_monitorFallback = !monitors.empty()))
+@@ -136,7 +148,9 @@ namespace dxvk {
+   
+   DxgiFactory::~DxgiFactory() {
+     g_dxgiOptions.release();
++#ifndef DXVK_BUILD_UMD
+     g_dxvkInstance.release();
++#endif
+   }
+   
+   
+@@ -528,6 +542,10 @@ namespace dxvk {
+     const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+           IDXGIOutput*          pRestrictToOutput,
+           IDXGISwapChain1**     ppSwapChain) {
++#ifdef DXVK_BUILD_UMD
++    Logger::err("DxgiFactory::CreateSwapChainBase: Not supported for UMD");
++    return DXGI_ERROR_UNSUPPORTED;
++#else
+     // Make sure the back buffer size is not zero
+     DXGI_SWAP_CHAIN_DESC1 desc = *pDesc;
+ 
+@@ -576,6 +594,7 @@ namespace dxvk {
+     // Wrap object in swap chain dispatcher
+     *ppSwapChain = new DxgiSwapChainDispatcher(frontendSwapChain.ref(), pDevice);
+     return S_OK;
++#endif
+   }
+ 
+ 
+diff --git a/src/dxgi/dxgi_factory.h b/src/dxgi/dxgi_factory.h
+index d6a68085..9e80ee14 100644
+--- a/src/dxgi/dxgi_factory.h
++++ b/src/dxgi/dxgi_factory.h
+@@ -57,6 +57,7 @@ namespace dxvk {
+     
+   public:
+     
++    DxgiFactory(const DxvkInstanceImportInfo &args, UINT Flags);
+     DxgiFactory(UINT Flags);
+     ~DxgiFactory();
+     
+diff --git a/src/dxvk/dxvk_adapter.cpp b/src/dxvk/dxvk_adapter.cpp
+index 96dfa5d1..a309a9e8 100644
+--- a/src/dxvk/dxvk_adapter.cpp
++++ b/src/dxvk/dxvk_adapter.cpp
+@@ -29,6 +29,7 @@ namespace dxvk {
+     m_capabilities  (instance, handle, nullptr) {
+     const auto& properties = m_capabilities.getProperties();
+ 
++#ifndef DXVK_BUILD_UMD
+     if (properties.vk11.deviceLUIDValid) {
+       D3DKMT_OPENADAPTERFROMLUID open = { };
+       memcpy(&open.AdapterLuid, properties.vk11.deviceLUID, sizeof(open.AdapterLuid));
+@@ -38,15 +39,18 @@ namespace dxvk {
+       else
+         m_kmtLocal = open.hAdapter;
+     }
++#endif
+   }
+   
+   
+   DxvkAdapter::~DxvkAdapter() {
++#ifndef DXVK_BUILD_UMD
+     if (m_kmtLocal) {
+       D3DKMT_CLOSEADAPTER close = { };
+       close.hAdapter = m_kmtLocal;
+       D3DKMTCloseAdapter(&close);
+     }
++#endif
+   }
+ 
+ 
+diff --git a/src/dxvk/dxvk_cmdlist.cpp b/src/dxvk/dxvk_cmdlist.cpp
+index 1a5b3ad6..961bd3b6 100644
+--- a/src/dxvk/dxvk_cmdlist.cpp
++++ b/src/dxvk/dxvk_cmdlist.cpp
+@@ -58,8 +58,9 @@ namespace dxvk {
+ 
+ 
+   VkResult DxvkCommandSubmission::submit(
+-          DxvkDevice*           device,
+-          VkQueue               queue) {
++          DxvkDevice*               device,
++          VkQueue                   queue,
++          const VkFrameBoundaryEXT* frameBoundary) {
+     auto vk = device->vkd();
+ 
+     VkSubmitInfo2 submitInfo = { VK_STRUCTURE_TYPE_SUBMIT_INFO_2 };
+@@ -79,6 +80,9 @@ namespace dxvk {
+       submitInfo.pSignalSemaphoreInfos = m_semaphoreSignals.data();
+     }
+ 
++    if (frameBoundary)
++      submitInfo.pNext = frameBoundary;
++
+     VkResult vr = VK_SUCCESS;
+ 
+     if (!this->isEmpty())
+@@ -225,7 +229,8 @@ namespace dxvk {
+   : m_device        (device),
+     m_vkd           (device->vkd()),
+     m_vki           (device->vki()),
+-    m_checkpoints   (device->getCheckpointBuffer()) {
++    m_checkpoints   (device->getCheckpointBuffer()),
++    m_trackWrittenPrimaries(m_device->features().extFrameBoundary.frameBoundary) {
+     const auto& graphicsQueue = m_device->queues().graphics;
+     const auto& transferQueue = m_device->queues().transfer;
+ 
+@@ -269,6 +274,16 @@ namespace dxvk {
+       bool isLast  = i == m_cmdSubmissions.size() - 1;
+ 
+       const auto& cmd = m_cmdSubmissions[i];
++      const VkFrameBoundaryEXT* pFrameBoundary = nullptr;
++
++      VkFrameBoundaryEXT frameBoundary = { VK_STRUCTURE_TYPE_FRAME_BOUNDARY_EXT };
++      if (unlikely(m_trackWrittenPrimaries && cmd.m_writtenPrimaries.size() > 0)) {
++        // TODO: provide reasonable frameID and flags
++        frameBoundary.pImages = cmd.m_writtenPrimaries.data();
++        frameBoundary.imageCount = cmd.m_writtenPrimaries.size();
++
++        pFrameBoundary = &frameBoundary;
++      }
+ 
+       auto sparseBind = cmd.sparseBind
+         ? &m_cmdSparseBinds[cmd.sparseCmd]
+@@ -309,7 +324,7 @@ namespace dxvk {
+         m_commandSubmission.signalSemaphore(semaphores.transfer,
+           ++timelines.transfer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+ 
+-        if ((status = m_commandSubmission.submit(m_device, transfer.queueHandle)))
++        if ((status = m_commandSubmission.submit(m_device, transfer.queueHandle, pFrameBoundary)))
+           return status;
+ 
+         m_commandSubmission.waitSemaphore(semaphores.transfer,
+@@ -351,7 +366,7 @@ namespace dxvk {
+         ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+ 
+       // Finally, submit all graphics commands of the current submission
+-      if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle)))
++      if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle, pFrameBoundary)))
+         return status;
+ 
+       // If there are WSI semaphores involved, do another submit only
+@@ -361,7 +376,7 @@ namespace dxvk {
+         m_commandSubmission.signalSemaphore(semaphores.graphics,
+           ++timelines.graphics, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT);
+ 
+-        if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle)))
++        if ((status = m_commandSubmission.submit(m_device, graphics.queueHandle, nullptr)))
+           return status;
+       }
+ 
+@@ -371,7 +386,7 @@ namespace dxvk {
+         m_commandSubmission.waitSemaphore(semaphores.graphics,
+           timelines.graphics, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
+ 
+-        if (isLast && (status = m_commandSubmission.submit(m_device, transfer.queueHandle)))
++        if (isLast && (status = m_commandSubmission.submit(m_device, transfer.queueHandle, nullptr)))
+           return status;
+       }
+     }
+diff --git a/src/dxvk/dxvk_cmdlist.h b/src/dxvk/dxvk_cmdlist.h
+index 585d1c15..3134b66f 100644
+--- a/src/dxvk/dxvk_cmdlist.h
++++ b/src/dxvk/dxvk_cmdlist.h
+@@ -127,11 +127,13 @@ namespace dxvk {
+      *
+      * \param [in] device DXVK device
+      * \param [in] queue Queue to submit to
++     * \param [in] frameBoundary The frame boundary info
+      * \returns Submission return value
+      */
+     VkResult submit(
+-            DxvkDevice*           device,
+-            VkQueue               queue);
++            DxvkDevice*               device,
++            VkQueue                   queue,
++            const VkFrameBoundaryEXT* frameBoundary);
+ 
+     /**
+      * \brief Resets object
+@@ -169,6 +171,14 @@ namespace dxvk {
+     uint32_t            sparseCmd   = 0;
+ 
+     std::array<VkCommandBuffer, uint32_t(DxvkCmdBuffer::Count)> cmdBuffers = { };
++
++    small_vector<VkImage, 8> m_writtenPrimaries;
++
++    void appendPrimary(VkImage image) {
++      // Linear search is fine here
++      if (std::find(m_writtenPrimaries.begin(), m_writtenPrimaries.end(), image) == m_writtenPrimaries.end())
++        m_writtenPrimaries.push_back(image);
++    }
+   };
+ 
+ 
+@@ -336,6 +346,20 @@ namespace dxvk {
+         m_objectTracker.track<DxvkObjectRef<DxvkSampler>>(std::move(sampler));
+     }
+ 
++    /**
++     * \brief Tracks an object if it's a written primary
++     *
++     * \param [in] object Object to track
++     * \param [in] access Resource access mode
++     */
++    template<typename T>
++    void trackWrittenPrimary(T* object, DxvkAccess access) {
++      // Only images can be primaries, neither buffers nor paged resources
++      if constexpr (std::is_same_v<T, DxvkImage>)
++        if (unlikely(m_trackWrittenPrimaries && access == DxvkAccess::Write && object->info().primary))
++          m_cmd.appendPrimary(object->handle());
++    }
++
+     /**
+      * \brief Tracks a resource with access mode
+      *
+@@ -347,18 +371,24 @@ namespace dxvk {
+      */
+     template<typename T>
+     void track(Rc<T>&& object, DxvkAccess access) {
++      trackWrittenPrimary(object.ptr(), access);
++
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(std::move(object), access);
+     }
+ 
+     template<typename T>
+     void track(const Rc<T>& object, DxvkAccess access) {
++      trackWrittenPrimary(object.ptr(), access);
++
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(object.ptr(), access);
+     }
+ 
+     template<typename T>
+     void track(T* object, DxvkAccess access) {
++      trackWrittenPrimary(object, access);
++
+       if (object->trackId(m_trackingId, access))
+         m_objectTracker.track<DxvkResourceRef>(object, access);
+     }
+@@ -1390,6 +1420,8 @@ namespace dxvk {
+ 
+     bool m_descriptorHeapInvalidated = false;
+ 
++    bool m_trackWrittenPrimaries = false;
++
+     std::array<int32_t, uint32_t(DxvkCmdBuffer::Count)> m_checkpointIds = {};
+ 
+     force_inline VkCommandBuffer getCmdBuffer() const {
+diff --git a/src/dxvk/dxvk_device.cpp b/src/dxvk/dxvk_device.cpp
+index 0ac710cf..bffef8f1 100644
+--- a/src/dxvk/dxvk_device.cpp
++++ b/src/dxvk/dxvk_device.cpp
+@@ -25,6 +25,7 @@ namespace dxvk {
+     m_checkpoints       (this),
+     m_submissionQueue   (this, queueCallback) {
+ 
++#ifndef DXVK_BUILD_UMD
+     if (adapter->kmtLocal()) {
+       D3DKMT_CREATEDEVICE create = { };
+       create.hAdapter = adapter->kmtLocal();
+@@ -33,6 +34,7 @@ namespace dxvk {
+       else
+         m_kmtLocal = create.hDevice;
+     }
++#endif
+ 
+     determineShaderOptions();
+ 
+@@ -44,11 +46,13 @@ namespace dxvk {
+   
+   
+   DxvkDevice::~DxvkDevice() {
++#ifndef DXVK_BUILD_UMD
+     if (m_kmtLocal) {
+       D3DKMT_DESTROYDEVICE destroy = { };
+       destroy.hDevice = m_kmtLocal;
+       D3DKMTDestroyDevice(&destroy);
+     }
++#endif
+ 
+     // If we are being destroyed during/after DLL process detachment
+     // from TerminateProcess, etc, our CS threads are already destroyed
+diff --git a/src/dxvk/dxvk_device_info.cpp b/src/dxvk/dxvk_device_info.cpp
+index 6e821e96..c7fc7195 100644
+--- a/src/dxvk/dxvk_device_info.cpp
++++ b/src/dxvk/dxvk_device_info.cpp
+@@ -27,6 +27,7 @@ namespace dxvk {
+     HANDLE_EXT(extDynamicRenderingUnusedAttachments); \
+     HANDLE_EXT(extExtendedDynamicState3);          \
+     HANDLE_EXT(extFragmentShaderInterlock);        \
++    HANDLE_EXT(extFrameBoundary);                  \
+     HANDLE_EXT(extFullScreenExclusive);            \
+     HANDLE_EXT(extGraphicsPipelineLibrary);        \
+     HANDLE_EXT(extHdrMetadata);                    \
+@@ -991,6 +992,9 @@ namespace dxvk {
+       ENABLE_EXT_FEATURE(extFragmentShaderInterlock, fragmentShaderSampleInterlock, false),
+       ENABLE_EXT_FEATURE(extFragmentShaderInterlock, fragmentShaderPixelInterlock, false),
+ 
++      /* Enables frame boundary tracking for offscreen rendering */
++      ENABLE_EXT_FEATURE(extFrameBoundary, frameBoundary, false),
++
+       /* Windows-only extension to work around driver-side FSE issues */
+       ENABLE_EXT(extFullScreenExclusive, false),
+ 
+diff --git a/src/dxvk/dxvk_device_info.h b/src/dxvk/dxvk_device_info.h
+index 547ded9e..d02406b1 100644
+--- a/src/dxvk/dxvk_device_info.h
++++ b/src/dxvk/dxvk_device_info.h
+@@ -3,6 +3,7 @@
+ #include <optional>
+ #include <string>
+ #include <vector>
++#include <vulkan/vulkan_core.h>
+ 
+ #include "dxvk_include.h"
+ 
+@@ -71,6 +72,7 @@ namespace dxvk {
+     VkPhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT extDynamicRenderingUnusedAttachments = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_FEATURES_EXT };
+     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT          extExtendedDynamicState3        = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT        extFragmentShaderInterlock      = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
++    VkPhysicalDeviceFrameBoundaryFeaturesEXT                  extFrameBoundary                = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAME_BOUNDARY_FEATURES_EXT };
+     VkBool32                                                  extFullScreenExclusive          = VK_FALSE;
+     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT        extGraphicsPipelineLibrary      = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT };
+     VkBool32                                                  extHdrMetadata                  = VK_FALSE;
+@@ -151,6 +153,7 @@ namespace dxvk {
+     VkExtensionProperties extDynamicRenderingUnusedAttachments = vk::makeExtension(VK_EXT_DYNAMIC_RENDERING_UNUSED_ATTACHMENTS_EXTENSION_NAME);
+     VkExtensionProperties extExtendedDynamicState3          = vk::makeExtension(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+     VkExtensionProperties extFragmentShaderInterlock        = vk::makeExtension(VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
++    VkExtensionProperties extFrameBoundary                  = vk::makeExtension(VK_EXT_FRAME_BOUNDARY_EXTENSION_NAME);
+     VkExtensionProperties extFullScreenExclusive            = vk::makeExtension(VK_EXT_FULL_SCREEN_EXCLUSIVE_EXTENSION_NAME);
+     VkExtensionProperties extGraphicsPipelineLibrary        = vk::makeExtension(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME);
+     VkExtensionProperties extHdrMetadata                    = vk::makeExtension(VK_EXT_HDR_METADATA_EXTENSION_NAME);
+diff --git a/src/dxvk/dxvk_fence.cpp b/src/dxvk/dxvk_fence.cpp
+index 334ea4e4..860f9a59 100644
+--- a/src/dxvk/dxvk_fence.cpp
++++ b/src/dxvk/dxvk_fence.cpp
+@@ -74,11 +74,13 @@ namespace dxvk {
+       }
+       m_thread.join();
+     }
++#ifndef DXVK_BUILD_UMD
+     if (m_kmtLocal) {
+       D3DKMT_DESTROYSYNCHRONIZATIONOBJECT desc = { };
+       desc.hSyncObject = m_kmtLocal;
+       D3DKMTDestroySynchronizationObject(&desc);
+     }
++#endif
+     m_vkd->vkDestroySemaphore(m_vkd->device(), m_semaphore, nullptr);
+   }
+ 
+@@ -195,7 +197,9 @@ namespace dxvk {
+ 
+ 
+   void DxvkFence::initKmtHandles() {
+-#ifdef _WIN32
++#if defined(DXVK_BUILD_UMD)
++    /* Do nothing */
++#elif defined(_WIN32)
+     VkSemaphoreGetWin32HandleInfoKHR win32HandleInfo = { VK_STRUCTURE_TYPE_SEMAPHORE_GET_WIN32_HANDLE_INFO_KHR };
+     win32HandleInfo.semaphore = m_semaphore;
+     win32HandleInfo.handleType = m_info.sharedType;
+diff --git a/src/dxvk/dxvk_image.h b/src/dxvk/dxvk_image.h
+index 5dac215c..4fb18141 100644
+--- a/src/dxvk/dxvk_image.h
++++ b/src/dxvk/dxvk_image.h
+@@ -67,6 +67,9 @@ namespace dxvk {
+     // Image is likely to have a short lifetime
+     VkBool32 transient = VK_FALSE;
+ 
++    // Image can be displayed directly on the screen
++    VkBool32 primary = VK_FALSE;
++
+     // Image view formats that can
+     // be used with this image
+     uint32_t viewFormatCount = 0;
+diff --git a/src/dxvk/dxvk_instance.cpp b/src/dxvk/dxvk_instance.cpp
+index a7cb07b9..e3eaac68 100644
+--- a/src/dxvk/dxvk_instance.cpp
++++ b/src/dxvk/dxvk_instance.cpp
+@@ -5,6 +5,9 @@
+ #include "dxvk_openvr.h"
+ #include "dxvk_openxr.h"
+ #include "dxvk_platform_exts.h"
++#ifdef DXVK_BUILD_UMD
++#include "dxvk_umd_exts.h"
++#endif
+ 
+ #include "../wsi/wsi_platform.h"
+ 
+@@ -27,7 +30,9 @@ namespace dxvk {
+     Logger::info(str::format("DXVK: ", DXVK_VERSION));
+     Logger::info(str::format("Build: ", DXVK_TARGET, " ", DXVK_COMPILER, " ", DXVK_COMPILER_VERSION));
+ 
++#ifndef DXVK_BUILD_UMD
+     wsi::init();
++#endif
+ 
+     m_config = Config::getUserConfig();
+     m_config.merge(Config::getAppConfig(env::getExePath()));
+@@ -40,10 +45,14 @@ namespace dxvk {
+       throw DxvkError("Failed to load vulkan-1 library.");
+ 
+     // Initialize extension providers
++#ifdef DXVK_BUILD_UMD
++    m_extProviders.push_back(&DxvkUMDExts::s_instance);
++#else
+     m_extProviders.push_back(&DxvkPlatformExts::s_instance);
+ #ifdef _WIN32
+     m_extProviders.push_back(&VrInstance::s_instance);
+     m_extProviders.push_back(&DxvkXrProvider::s_instance);
++#endif
+ #endif
+ 
+     Logger::info("Extension providers:");
+@@ -65,7 +74,9 @@ namespace dxvk {
+     if (m_messenger)
+       m_vki->vkDestroyDebugUtilsMessengerEXT(m_vki->instance(), m_messenger, nullptr);
+ 
++#ifndef DXVK_BUILD_UMD
+     wsi::quit();
++#endif
+   }
+   
+   
+diff --git a/src/dxvk/dxvk_memory.cpp b/src/dxvk/dxvk_memory.cpp
+index 6a17c90c..cc4d0914 100644
+--- a/src/dxvk/dxvk_memory.cpp
++++ b/src/dxvk/dxvk_memory.cpp
+@@ -280,12 +280,14 @@ namespace dxvk {
+ 
+ 
+   DxvkResourceAllocation::~DxvkResourceAllocation() {
++#ifndef DXVK_BUILD_UMD
+     if (unlikely(m_kmtLocal)) {
+       D3DKMT_DESTROYALLOCATION destroy = { };
+       destroy.hDevice = m_allocator->device()->kmtLocal();
+       destroy.hResource = m_kmtLocal;
+       D3DKMTDestroyAllocation(&destroy);
+     }
++#endif
+ 
+     if (m_buffer) {
+       if (unlikely(m_bufferViews))
+@@ -336,7 +338,8 @@ namespace dxvk {
+ 
+ 
+   void DxvkResourceAllocation::initKmtHandles(VkExternalMemoryHandleTypeFlagBits handleType) {
+-#ifdef _WIN32
++    // TODO: maybe just ignore D3DKMT_OPENRESOURCE* for UMD instead?
++#if defined(_WIN32) && !defined(DXVK_BUILD_UMD)
+     auto device = m_allocator->device();
+     auto vk = device->vkd();
+ 
+diff --git a/src/dxvk/dxvk_umd_exts.cpp b/src/dxvk/dxvk_umd_exts.cpp
+new file mode 100644
+index 00000000..cf34f12d
+--- /dev/null
++++ b/src/dxvk/dxvk_umd_exts.cpp
+@@ -0,0 +1,35 @@
++#include "dxvk_umd_exts.h"
++
++namespace dxvk {
++
++  DxvkUMDExts DxvkUMDExts::s_instance;
++
++  std::string_view DxvkUMDExts::getName() {
++    return "D3D11 UMD";
++  }
++
++
++  DxvkExtensionList DxvkUMDExts::getInstanceExtensions() {
++    return DxvkExtensionList();
++  }
++
++
++  DxvkExtensionList DxvkUMDExts::getDeviceExtensions(
++          uint32_t      adapterId) {
++    DxvkExtensionList names{vk::makeExtension(VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME)};
++
++    return names;
++  }
++
++
++  void DxvkUMDExts::initInstanceExtensions() {
++
++  }
++
++
++  void DxvkUMDExts::initDeviceExtensions(
++    const DxvkInstance* instance) {
++
++  }
++
++}
+diff --git a/src/dxvk/dxvk_umd_exts.h b/src/dxvk/dxvk_umd_exts.h
+new file mode 100644
+index 00000000..b6b3b768
+--- /dev/null
++++ b/src/dxvk/dxvk_umd_exts.h
+@@ -0,0 +1,26 @@
++#pragma once
++
++#include "dxvk_extension_provider.h"
++
++namespace dxvk {
++
++  class DxvkUMDExts : public DxvkExtensionProvider {
++
++  public:
++
++    std::string_view getName();
++
++    DxvkExtensionList getInstanceExtensions();
++
++    DxvkExtensionList getDeviceExtensions(
++            uint32_t      adapterId);
++
++    void initInstanceExtensions();
++
++    void initDeviceExtensions(
++      const DxvkInstance* instance);
++
++    static DxvkUMDExts s_instance;
++  };
++
++}
+diff --git a/src/util/log/log.cpp b/src/util/log/log.cpp
+index 5158cd7e..d111ae0e 100644
+--- a/src/util/log/log.cpp
++++ b/src/util/log/log.cpp
+@@ -4,6 +4,10 @@
+ 
+ #include "../util_env.h"
+ 
++#ifdef DXVK_BUILD_UMD
++extern "C" int __cdecl DXVK_umd_log_output(const char *);
++#endif
++
+ namespace dxvk {
+   
+   Logger::Logger(const std::string& fileName)
+@@ -55,7 +59,9 @@ namespace dxvk {
+       const char* prefix = s_prefixes.at(static_cast<uint32_t>(level));
+ 
+       if (!std::exchange(m_initialized, true)) {
+-#ifdef _WIN32
++#if defined(DXVK_BUILD_UMD)
++        m_wineLogOutput = DXVK_umd_log_output;
++#elif defined(_WIN32)
+         HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+ 
+         if (ntdll)
+diff --git a/src/util/util_shared_res.cpp b/src/util/util_shared_res.cpp
+index 2a86da71..426a609a 100644
+--- a/src/util/util_shared_res.cpp
++++ b/src/util/util_shared_res.cpp
+@@ -7,7 +7,7 @@
+ 
+ namespace dxvk {
+ 
+-#ifdef _WIN32
++#if defined(_WIN32) && !defined(DXVK_BUILD_UMD)
+   #define IOCTL_SHARED_GPU_RESOURCE_OPEN             CTL_CODE(FILE_DEVICE_VIDEO, 1, METHOD_BUFFERED, FILE_WRITE_ACCESS)
+ 
+   HANDLE openKmtHandle(HANDLE kmt_handle) {
